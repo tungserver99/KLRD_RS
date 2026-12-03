@@ -22,9 +22,9 @@ def verify_merged(state):
             or receipt['files']!=file_manifest(path)):
         raise ValueError('Missing/changed merged checkpoint; run explicit training/merge first')
     config=read_json(path/'config.json')
-    if (config.get('model_type')!='qwen2' or config.get('auto_map')
-            or any('KLRD' in a for a in config.get('architectures',[]))):
-        raise ValueError('Student must be an ordinary Qwen2 checkpoint')
+    if (config.get('model_type')!=state['cfg'].model_type or config.get('auto_map')
+            or state['cfg'].hf_architecture not in (config.get('architectures') or [])):
+        raise ValueError('Student must be an ordinary model matching the pinned E3 architecture')
     state['verified_merged_file_manifest']={'path':str(path.resolve()),'files':receipt['files']}
     return receipt
 

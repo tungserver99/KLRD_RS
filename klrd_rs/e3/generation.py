@@ -77,6 +77,8 @@ def generate(state, rows, output_path, model_path=None, kind='student'):
         'seed':cfg.seed,'kind':kind,'requested_batch_size':cfg.generation_batch_size,
         'actual_request_batch_size':execution['request_batch_size'],
         'model_files':model_files}
+    if cfg.model_type != 'qwen2':
+        settings['model_type'] = cfg.model_type
     identity={'run':state['identity'],'settings':settings,'prompts_sha256':digest(prompts)}
     binding=output_path.with_suffix('.identity.json')
     if binding.exists():
@@ -241,8 +243,8 @@ def _worker(request_path):
     pending=_pending_rows(rows,existing)
     tokenizer=AutoTokenizer.from_pretrained(settings['tokenizer'],revision=settings['tokenizer_revision'],trust_remote_code=False)
     model_config=AutoConfig.from_pretrained(settings['model'],revision=settings['revision'],trust_remote_code=False)
-    if model_config.model_type!='qwen2' or getattr(model_config,'auto_map',None):
-        raise ValueError('Only standard Qwen2 inference is permitted')
+    if model_config.model_type!=settings.get('model_type','qwen2') or getattr(model_config,'auto_map',None):
+        raise ValueError('Only the explicitly profiled standard HF architecture is permitted')
     gen_config=GenerationConfig.from_pretrained(settings['model'],revision=settings['revision'])
     eos=gen_config.eos_token_id
     settings['eos_token_ids']=[int(eos)] if isinstance(eos,int) else [int(i) for i in (eos or [])]

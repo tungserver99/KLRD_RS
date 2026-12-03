@@ -7,6 +7,8 @@ class E3Config:
     profile: str='pilot'
     model: str='Qwen/Qwen2.5-3B-Instruct'
     revision: str='aa8e72537993ba99e69dfaafa59ed015b17504d1'
+    model_type: str='qwen2'
+    hf_architecture: str='Qwen2ForCausalLM'
     dataset: str='HuggingFaceH4/ultrachat_200k'
     dataset_revision: str='8049631c405ae6576f93f445c6b8166f76f5505a'
     tau: float=.8
@@ -46,6 +48,8 @@ class E3Config:
 
     def __post_init__(self):
         if self.profile not in ('pilot','full'):raise ValueError('profile must be pilot or full')
+        if (self.model_type,self.hf_architecture) not in (('qwen2','Qwen2ForCausalLM'),('llama','LlamaForCausalLM')):
+            raise ValueError('Unsupported E3 model architecture contract')
         if self.owner_key_id!=0:raise ValueError('This predeclared E3 study uses key0 only')
         if self.generation_backend not in ('hf','vllm'):raise ValueError('Unknown generation backend')
         if self.generation_dtype not in ('float32','bfloat16'):raise ValueError('Generation dtype must be explicit float32 or bfloat16')
@@ -61,6 +65,11 @@ class E3Config:
 
     def resolved(self):
         values=asdict(self)
+        # Keep legacy Qwen run identities byte-for-byte compatible: these two
+        # fields are implicit in every historical Qwen E3 profile.
+        if self.model_type=='qwen2':
+            values.pop('model_type',None)
+            values.pop('hf_architecture',None)
         for name,value in values.items():
             if isinstance(value,tuple):values[name]=list(value)
         return dict(values,train_count=self.train_count,validation_count=self.validation_count,

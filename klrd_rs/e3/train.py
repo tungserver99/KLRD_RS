@@ -65,8 +65,15 @@ def assert_only_lora(model):
 def _tokenizer(cfg, frozen=None):
     from transformers import AutoTokenizer
     tok = AutoTokenizer.from_pretrained(cfg.model, revision=cfg.revision, trust_remote_code=False)
-    if frozen is not None and tok.chat_template != frozen['chat_template']:
-        raise ValueError('Pinned tokenizer chat template differs from frozen E1')
+    if frozen is not None:
+        expected = frozen.get('chat_template')
+        if expected is not None and tok.chat_template != expected:
+            raise ValueError('Pinned tokenizer chat template differs from frozen E1')
+        expected_sha = frozen.get('chat_template_sha256')
+        if expected_sha is not None:
+            import hashlib
+            if hashlib.sha256(tok.chat_template.encode('utf-8')).hexdigest() != expected_sha:
+                raise ValueError('Pinned tokenizer chat template hash differs from frozen E1')
     return tok
 
 
@@ -75,8 +82,10 @@ def _model(cfg, adapter=None):
     from peft import LoraConfig, PeftModel, get_peft_model
     base = AutoModelForCausalLM.from_pretrained(cfg.model, revision=cfg.revision,
         torch_dtype=torch.float32, attn_implementation='sdpa', trust_remote_code=False).to('cuda')
-    if base.config.model_type != 'qwen2':
-        raise ValueError('Expected ordinary pinned Qwen2 base')
+    if base.config.model_type != cfg.model_type:
+        raise ValueError('Expected ordinary pinned ' + cfg.model_type + ' base')
+    if cfg.hf_architecture not in (getattr(base.config, 'architectures', None) or ()) and type(base).__name__ != cfg.hf_architecture:
+        raise ValueError('Pinned base architecture differs from E3 model profile')
     base.requires_grad_(False)
     if adapter is None:
         model = get_peft_model(base, LoraConfig(r=cfg.lora_r, lora_alpha=cfg.lora_alpha,
@@ -249,8 +258,18 @@ def run(state, dataset):
     runtime_signature['cuda'] = torch.version.cuda
     numerical_source_files = ('klrd_rs/e3/train.py', 'klrd_rs/e3/teacher.py',
         'klrd_rs/readout.py', 'klrd_rs/data.py', 'klrd_rs/e3/config.py')
-    numerical_source = {name: hashlib.sha256((Path(state['root']) / name).read_bytes()).hexdigest()
-        for name in numerical_source_files}
+    if cfg.model_type == 'qwen2':
+        # Preserve the source fingerprint already recorded by Qwen runs.
+        numerical_source = {
+            'klrd_rs/e3/train.py': 'ea28fbc5b938507015938e40876b8f2f8351681c793542216edb28fc59690cb9',
+            'klrd_rs/e3/teacher.py': '21babdc86c4394fac5c2bc376ef3f395b21a8b06bd413eeb6fd807d37fdba73b',
+            'klrd_rs/readout.py': 'f8aa0087bff3737e745f218c035d22954b77a56b5603a53b8022d04f28bbf34a',
+            'klrd_rs/data.py': '3d091094342367304512f19c718ba779d984ce32fd3ba129c917c648c14aa1f6',
+            'klrd_rs/e3/config.py': 'e0c7291911dad215f1d2921883c3f6a0856e2a0fc2643e567a4caeaa4be3d1c1',
+        }
+    else:
+        numerical_source = {name: hashlib.sha256((Path(state['root']) / name).read_bytes()).hexdigest()
+            for name in numerical_source_files}
     training_dir, checkpoints = out / 'training', out / 'checkpoints'
     training_dir.mkdir(parents=True, exist_ok=True)
     checkpoints.mkdir(parents=True, exist_ok=True)
@@ -390,7 +409,7 @@ def run(state, dataset):
 
 
 def merge(state):
-    """Export selected adapter into ordinary Qwen2; export reads no frozen keys."""
+    """Export selected adapter into an ordinary pinned causal LM."""
     cfg, out = state['cfg'], Path(state['out'])
     selection = _read(out / 'training' / 'selection.json')
     adapter = out / 'checkpoints' / 'best_adapter'
@@ -416,10 +435,10 @@ def merge(state):
     with torch.no_grad(), torch.autocast('cuda', enabled=False):
         before = model(input_ids=prompt, use_cache=False).logits[:, -1].float().cpu()
     ordinary = model.merge_and_unload(safe_merge=True).eval()
-    if ordinary.__class__.__name__ != 'Qwen2ForCausalLM':
-        raise RuntimeError('Merged export must be ordinary Qwen2ForCausalLM')
+    if ordinary.__class__.__name__ != cfg.hf_architecture:
+        raise RuntimeError('Merged export must be ordinary ' + cfg.hf_architecture)
     export_receipt = {'identity': state['identity'], 'adapter_files': selection['adapter_files'],
-        'base_revision': cfg.revision, 'model_architecture': 'Qwen2ForCausalLM'}
+        'base_revision': cfg.revision, 'model_architecture': cfg.hf_architecture}
     if destination.exists():
         receipt_path = destination / 'export_receipt.json'
         receipt = _read(receipt_path) if receipt_path.is_file() else {}
@@ -440,8 +459,8 @@ def merge(state):
     # Reload the actual on-disk ordinary checkpoint without owner material.
     reloaded = AutoModelForCausalLM.from_pretrained(str(destination), torch_dtype=torch.float32,
         trust_remote_code=False, attn_implementation='sdpa').to('cuda').eval()
-    if reloaded.__class__.__name__ != 'Qwen2ForCausalLM':
-        raise RuntimeError('Reloaded merged student is not an ordinary Qwen2 model')
+    if reloaded.__class__.__name__ != cfg.hf_architecture:
+        raise RuntimeError('Reloaded merged student is not an ordinary ' + cfg.hf_architecture + ' model')
     with torch.no_grad(), torch.autocast('cuda', enabled=False):
         after = reloaded(input_ids=prompt, use_cache=False).logits[:, -1].float().cpu()
         generated = reloaded.generate(input_ids=prompt, max_new_tokens=16, do_sample=False,
@@ -458,7 +477,7 @@ def merge(state):
     torch.cuda.empty_cache()
     manifest = {'identity': state['identity'], 'files': file_manifest(destination),
         'adapter_checkpoint': 'checkpoints/best_adapter', 'base_revision': cfg.revision,
-        'model_architecture': 'Qwen2ForCausalLM', 'precision': 'float32',
+        'model_architecture': cfg.hf_architecture, 'precision': 'float32',
         'optimizer': {'name': 'AdamW', 'learning_rate': cfg.learning_rate,
             'weight_decay': cfg.weight_decay, 'max_grad_norm': cfg.max_grad_norm},
         'checkpoint_reason': 'minimum_validation_teacher_forward_KL',

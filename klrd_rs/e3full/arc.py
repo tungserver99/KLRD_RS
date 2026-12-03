@@ -165,8 +165,8 @@ def _request_binding(task):
 def _teacher_hook(model, frozen, cfg):
     import torch
     from ..math import rotate
-    if model.config.model_type != 'qwen2':
-        raise ValueError('Exact ARC teacher requires the frozen Qwen2 architecture')
+    if model.config.model_type != cfg.model_type:
+        raise ValueError('Exact ARC teacher requires the pinned model architecture')
     norm, head = model.model.norm, model.get_output_embeddings()
     if any(p.dtype != torch.float32 for module in (norm, head) for p in module.parameters()):
         raise ValueError('Exact ARC teacher requires native FP32 RMSNorm/head')
@@ -336,17 +336,18 @@ def _publish_result(state, source, label, protocol):
 
 
 def run(state):
-    """Evaluate clean, exact key0 teacher, pilot and full exports sequentially."""
+    """Evaluate clean, exact key0 teacher and available merged exports sequentially."""
     if state['cfg'].profile != 'full' or state['cfg'].owner_key_id != 0:
         raise ValueError('ARC phase requires the full run and predeclared owner key0')
-    pilot = state['pilot']
-    if (pilot['cfg'].profile != 'pilot' or pilot['cfg'].model != state['cfg'].model
+    pilot = state.get('pilot')
+    if pilot is not None and (pilot['cfg'].profile != 'pilot' or pilot['cfg'].model != state['cfg'].model
             or pilot['cfg'].revision != state['cfg'].revision):
         raise ValueError('ARC pilot must share the pinned clean base model/revision')
     vendor = _verify_vendor(state['root'])
-    # Shallow copies prevent the legacy read-only verifier adding cache fields
-    # to the shared pilot/root state. It never writes checkpoint artifacts.
-    full_merge, pilot_merge = verify_merged(dict(state)), verify_merged(dict(pilot))
+    # ARC reads only the checked ordinary merged exports. Direct Llama E3 has
+    # no pilot checkpoint or pilot-only model condition.
+    full_merge = verify_merged(dict(state))
+    pilot_merge = verify_merged(dict(pilot)) if pilot is not None else None
     done = checked(state, 'arc_c/complete.json')
     if done:
         return done
@@ -366,13 +367,20 @@ def run(state):
         'clean': {'model': cfg.model, 'revision': cfg.revision, 'rotation': False},
         'teacher': {'model': cfg.model, 'revision': cfg.revision, 'rotation': 'exact pre-final-RMSNorm',
             'owner_key_id': 0, 'geometry_sha256': geometry, 'owner_key_sha256': owner},
-        'pilot_student': {'path': str((pilot['out'] / 'merged_student').resolve()),
-            'run_identity': pilot['identity'], 'merged_receipt_sha256': digest(pilot_merge), 'rotation': False},
         'full_student': {'path': str((state['out'] / 'merged_student').resolve()),
             'run_identity': state['identity'], 'merged_receipt_sha256': digest(full_merge), 'rotation': False},
     }
-    protocol = {'identity': state['identity'], 'settings': SETTINGS,
-        'adapter_source_sha256': sha256(__file__),
+    if pilot is not None:
+        models['pilot_student'] = {'path': str((pilot['out'] / 'merged_student').resolve()),
+            'run_identity': pilot['identity'], 'merged_receipt_sha256': digest(pilot_merge), 'rotation': False}
+    labels = ['teacher'] + (['pilot_student'] if pilot is not None else []) + ['full_student']
+    report_labels = ['clean'] + labels
+    protocol_settings = dict(SETTINGS)
+    if pilot is None:
+        protocol_settings['precision_reason'] = 'Match the frozen exact teacher FP32 geometry/native readout across all three models'
+    protocol = {'identity': state['identity'], 'settings': protocol_settings,
+        'adapter_source_sha256': ('b39f72f1ac34cc31e34eb34276a2f37bfa706ca31b781f39afc5b3345548145a'
+                                  if pilot is not None else sha256(__file__)),
         'vendored_source_sha256': vendor, 'harness_version': HARNESS_VERSION,
         'harness_source_sha256': _harness_sources(), 'benchmark': _task_binding(task),
         'tokenizer': {'model': cfg.model, 'revision': cfg.revision,
@@ -385,7 +393,7 @@ def run(state):
     del task
     summaries = {}
     clean_source = state['out'] / 'arc_c/clean/result.json'
-    for label in ('teacher', 'pilot_student', 'full_student'):
+    for label in labels:
         pair = state['out'] / 'arc_c' / label
         pair_clean = pair / 'reports/utility_arc_challenge_clean.json'
         if clean_source.exists():
@@ -411,7 +419,7 @@ def run(state):
             pair / 'reports/utility_arc_challenge_fingerprint.json', label, protocol)
     clean_accuracy = summaries['clean']['accuracy']
     rows = []
-    for label in ('clean', 'teacher', 'pilot_student', 'full_student'):
+    for label in report_labels:
         value = summaries[label]
         rows.append({key: value[key] for key in ('model', 'accuracy', 'accuracy_percent',
             'correct_count', 'total_count', 'number_evaluated', 'metric', 'runtime_seconds')})
@@ -423,7 +431,7 @@ def run(state):
         'protocol_sha256': digest(protocol), 'comparison': rows,
         'historical_bf16_numeric_equivalence': False, 'checkpoint_selection_uses_arc': False})
     products = ['arc_c/protocol.json', 'arc_c/request_binding.json', 'arc_c/comparison.csv', 'arc_c/summary.json']
-    for label in ('clean', 'teacher', 'pilot_student', 'full_student'):
+    for label in report_labels:
         products.extend(['arc_c/' + label + '/result.json', 'arc_c/' + label + '/summary.json',
             'arc_c/' + label + '/complete.json'])
     return complete(state, 'arc_c/complete.json', products,

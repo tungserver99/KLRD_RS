@@ -9,8 +9,10 @@ class TeacherStudent:
     def __init__(self, model, frozen, cfg):
         self.model, self.cfg = model, cfg
         self.base = model.get_base_model()
-        if self.base.config.model_type != 'qwen2':
-            raise ValueError('E3 requires the pinned ordinary Qwen2 architecture')
+        if self.base.config.model_type != cfg.model_type:
+            raise ValueError('E3 model type differs from the pinned architecture contract')
+        if cfg.hf_architecture not in (getattr(self.base.config, 'architectures', None) or ()) and type(self.base).__name__ != cfg.hf_architecture:
+            raise ValueError('E3 loaded architecture differs from the pinned model profile')
         self.backbone = self.base.model
         self.norm, self.head = self.backbone.norm, self.base.get_output_embeddings()
         self.device = self.head.weight.device
